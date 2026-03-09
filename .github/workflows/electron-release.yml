@@ -1,0 +1,286 @@
+name: Electron Build & Release
+
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: "应用名称（如 ClawBox、Verboo），用于产物文件名匹配"
+        required: true
+        type: string
+      oss-path:
+        description: "OSS 上传路径前缀（如 releases/clawbox）"
+        required: true
+        type: string
+      node-version:
+        description: "Node.js 版本"
+        required: false
+        type: string
+        default: "22"
+      build-linux:
+        description: "是否构建 Linux 版本"
+        required: false
+        type: boolean
+        default: false
+      mac-arch:
+        description: "macOS 架构：both / arm64 / x64"
+        required: false
+        type: string
+        default: "both"
+      pre-build-script:
+        description: "构建前执行的脚本（如 node scripts/download-openclaw.js）"
+        required: false
+        type: string
+        default: ""
+      github-repo:
+        description: "GitHub 仓库（owner/repo），用于 download.md 链接"
+        required: false
+        type: string
+        default: ""
+      oss-bucket-domain:
+        description: "OSS Bucket 域名（如 xxx.oss-cn-shanghai.aliyuncs.com）"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      APPLE_CERTIFICATE_BASE64:
+        required: false
+      APPLE_CERTIFICATE_PASSWORD:
+        required: false
+      APPLE_ID:
+        required: false
+      APPLE_APP_SPECIFIC_PASSWORD:
+        required: false
+      APPLE_TEAM_ID:
+        required: false
+      OSS_ENDPOINT:
+        required: false
+      OSS_ACCESS_KEY_ID:
+        required: false
+      OSS_ACCESS_KEY_SECRET:
+        required: false
+      OSS_BUCKET:
+        required: false
+
+jobs:
+  # ─── macOS ───
+  build-mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+
+      - run: npm ci
+
+      - name: Import Code Signing Certificate
+        if: ${{ secrets.APPLE_CERTIFICATE_BASE64 != '' }}
+        env:
+          CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 32)
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          echo "$CERTIFICATE_BASE64" | base64 --decode > $RUNNER_TEMP/certificate.p12
+          security import $RUNNER_TEMP/certificate.p12 -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+      # x64
+      - name: Pre-build (x64)
+        if: ${{ inputs.pre-build-script != '' && (inputs.mac-arch == 'both' || inputs.mac-arch == 'x64') }}
+        run: ${{ inputs.pre-build-script }}
+        env:
+          TARGET_ARCH: x64
+
+      - name: Build macOS (x64)
+        if: ${{ inputs.mac-arch == 'both' || inputs.mac-arch == 'x64' }}
+        run: npx vite build && npx electron-builder --mac --x64 --publish never
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+
+      # arm64
+      - name: Pre-build (arm64)
+        if: ${{ inputs.pre-build-script != '' && (inputs.mac-arch == 'both' || inputs.mac-arch == 'arm64') }}
+        run: ${{ inputs.pre-build-script }}
+        env:
+          TARGET_ARCH: arm64
+
+      - name: Build macOS (arm64)
+        if: ${{ inputs.mac-arch == 'both' || inputs.mac-arch == 'arm64' }}
+        run: npx vite build && npx electron-builder --mac --arm64 --publish never
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-build
+          path: |
+            release/*.dmg
+            release/*.zip
+            release/latest-mac.yml
+
+  # ─── Windows ───
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+
+      - run: npm ci
+
+      - name: Pre-build
+        if: ${{ inputs.pre-build-script != '' }}
+        run: ${{ inputs.pre-build-script }}
+        env:
+          TARGET_ARCH: x64
+
+      - name: Build Windows
+        run: npx vite build && npx electron-builder --win --x64 --publish never
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-build
+          path: |
+            release/*.exe
+            release/*.blockmap
+            release/latest.yml
+
+  # ─── Linux (可选) ───
+  build-linux:
+    if: ${{ inputs.build-linux }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+
+      - run: npm ci
+
+      - name: Pre-build
+        if: ${{ inputs.pre-build-script != '' }}
+        run: ${{ inputs.pre-build-script }}
+        env:
+          TARGET_ARCH: x64
+
+      - name: Build Linux
+        run: npx vite build && npx electron-builder --linux --publish never
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-build
+          path: |
+            release/*.AppImage
+            release/*.deb
+            release/*.rpm
+            release/latest-linux.yml
+
+  # ─── Release + OSS ───
+  release:
+    needs: [build-mac, build-windows, build-linux]
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v1
+        with:
+          files: |
+            artifacts/**/*.dmg
+            artifacts/**/*.zip
+            artifacts/**/*.exe
+            artifacts/**/*.blockmap
+            artifacts/**/*.AppImage
+            artifacts/**/*.deb
+            artifacts/**/*.rpm
+            artifacts/**/latest*.yml
+          generate_release_notes: true
+          draft: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup aliyun ossutil
+        if: ${{ secrets.OSS_ENDPOINT != '' }}
+        uses: manyuanrong/setup-ossutil@v3.0
+        with:
+          endpoint: ${{ secrets.OSS_ENDPOINT }}
+          access-key-id: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          access-key-secret: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+
+      - name: Flatten artifacts
+        if: ${{ secrets.OSS_ENDPOINT != '' }}
+        run: |
+          mkdir -p upload
+          find artifacts/ -type f \( \
+            -name "*.exe" -o -name "*.blockmap" -o -name "*.dmg" -o \
+            -name "*.zip" -o -name "*.AppImage" -o -name "*.deb" -o \
+            -name "*.rpm" -o -name "latest*.yml" \
+          \) -exec cp {} upload/ \;
+          ls -lh upload/
+
+      - name: Generate download.md
+        if: ${{ secrets.OSS_ENDPOINT != '' }}
+        run: |
+          VERSION=${GITHUB_REF#refs/tags/}
+          VERSION_NUM=${VERSION#v}
+          APP="${{ inputs.app-name }}"
+          REPO="${{ inputs.github-repo || github.repository }}"
+          OSS_BASE="https://${{ inputs.oss-bucket-domain || format('{0}.oss-cn-shanghai.aliyuncs.com', secrets.OSS_BUCKET) }}/${{ inputs.oss-path }}"
+          GH_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
+          GH_RELEASE="https://github.com/${REPO}/releases/tag/${VERSION}"
+
+          cat > upload/download.md << DLEOF
+          # ${APP} ${VERSION} 下载链接
+
+          ---
+
+          ## 🇨🇳 中国用户（国内高速下载）
+
+          **Windows:** ${OSS_BASE}/latest/${APP}.Setup.${VERSION_NUM}.exe
+          **macOS (Apple Silicon):** ${OSS_BASE}/latest/${APP}-${VERSION_NUM}-arm64.dmg
+          **macOS (Intel):** ${OSS_BASE}/latest/${APP}-${VERSION_NUM}.dmg
+
+          ---
+
+          ## 🌍 International Users (GitHub Download)
+
+          **Windows:** ${GH_BASE}/${APP}.Setup.${VERSION_NUM}.exe
+          **macOS (Apple Silicon):** ${GH_BASE}/${APP}-${VERSION_NUM}-arm64.dmg
+          **macOS (Intel):** ${GH_BASE}/${APP}-${VERSION_NUM}.dmg
+
+          ---
+
+          **GitHub Release:** ${GH_RELEASE}
+          **版本 / Version:** ${VERSION}
+          DLEOF
+
+          sed -i 's/^          //' upload/download.md
+          cat upload/download.md
+
+      - name: Upload to Aliyun OSS
+        if: ${{ secrets.OSS_ENDPOINT != '' }}
+        run: |
+          VERSION=${GITHUB_REF#refs/tags/}
+          ossutil cp -rf upload/ oss://${{ secrets.OSS_BUCKET }}/${{ inputs.oss-path }}/${VERSION}/
+          ossutil cp -rf upload/ oss://${{ secrets.OSS_BUCKET }}/${{ inputs.oss-path }}/latest/
